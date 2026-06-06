@@ -3,29 +3,30 @@ import numpy as np
 import random
 import time
 import copy
+from datetime import datetime, timedelta
 
 # ==========================================
-# 1. KONFIGURASI INPUT & PARAMETER (Bisa Diubah)
+# KONFIGURASI PARAMETER (Khusus Jenjang S2)
 # ==========================================
-# Contoh Konfigurasi untuk S2 (Silakan sesuaikan jika ingin beralih ke S1)
-FILE_EXCEL = "3 Sheet Dataset S2 GA dan PSO.xlsx" 
-INPUT_HARI = "Senin, Selasa, Rabu, Kamis, Jumat, Sabtu"
-INPUT_JAM = "15.00, 15.50, 16.40, 17.30, 19.00"
+FILE_EXCEL = "3 Sheet Dataset S2 GA dan PSO.xlsx" # Silakan ganti nama file jika berbeda
+JENJANG = "S2" 
 
-# Parameter Spesifik GA
-POP_SIZE = 50        # Jumlah Populasi
-MAX_GEN = 100        # Maksimal Generasi
-CR_RATE = 0.8        # Crossover Rate
-MUT_RATE = 0.2       # Mutation Rate
-T_SIZE = 5           # Tournament Size
+# Pengaturan Waktu Kuliah S2 (Senin - Sabtu, Jam 15.00 - 20.20)
+HARI_LIST = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu"]
+JAM_LIST = [
+    "15.00", "15.35", "16.10", "16.45", "17.20", # Sesi Sore sebelum Maghrib
+    "18.30", "19.05", "19.40", "20.15"           # Sesi Malam setelah Maghrib/Isya
+]
 
-# Proses List Hari dan Jam
-HARI_LIST = [x.strip() for x in INPUT_HARI.split(",") if x.strip()]
-JAM_LIST = [x.strip() for x in INPUT_JAM.split(",") if x.strip()]
-JUMLAH_TIMESLOT = len(HARI_LIST) * len(JAM_LIST)
+# Parameter Genetic Algorithm (GA)
+POP_SIZE = 50       
+MAX_GEN = 100       
+CR_RATE = 0.8       
+MUT_RATE = 0.2      
+T_SIZE = 5          
 
 # ==========================================
-# 2. FUNGSI BACKEND & DECODER
+# FUNGSI BACKEND & DECODER
 # ==========================================
 def load_and_prepare_data(file_path):
     df_ajar = pd.read_excel(file_path, sheet_name='Data Bidang Ajar')
@@ -78,8 +79,7 @@ def load_and_prepare_data(file_path):
             })
         return sesi_list
 
-    sesi_kuliah = proses_sesi(df_kelas)
-    return sesi_kuliah, ruangan
+    return proses_sesi(df_kelas), ruangan
 
 def decode_jadwal_ke_dataframe(solusi, sesi_kuliah, ruangan, jumlah_timeslot, hari_list, jam_list):
     peta_ruang = {}
@@ -98,6 +98,7 @@ def decode_jadwal_ke_dataframe(solusi, sesi_kuliah, ruangan, jumlah_timeslot, ha
                 peta_dosen[(dosen, w_aktif)].append(i)
 
     data_jadwal = []
+    
     for i, (id_ruang, id_waktu) in enumerate(solusi):
         sesi = sesi_kuliah[i]
         sks = sesi['sks']
@@ -113,14 +114,10 @@ def decode_jadwal_ke_dataframe(solusi, sesi_kuliah, ruangan, jumlah_timeslot, ha
             else:
                 bentrok_ruang = True 
                 
-        if bentrok_ruang and bentrok_dosen:
-            status = "❌ Bentrok Ruang & Dosen"
-        elif bentrok_ruang:
-            status = "⚠️ Bentrok Ruang"
-        elif bentrok_dosen:
-            status = "⚠️ Bentrok Dosen"
-        else:
-            status = "✅ Aman"
+        if bentrok_ruang and bentrok_dosen: status = "❌ Bentrok Ruang & Dosen"
+        elif bentrok_ruang: status = "⚠️ Bentrok Ruang"
+        elif bentrok_dosen: status = "⚠️ Bentrok Dosen"
+        else: status = "✅ Aman"
         
         hari_idx = id_waktu // jumlah_sesi_per_hari
         sesi_mulai = id_waktu % jumlah_sesi_per_hari
@@ -129,6 +126,17 @@ def decode_jadwal_ke_dataframe(solusi, sesi_kuliah, ruangan, jumlah_timeslot, ha
         nama_hari = hari_list[hari_idx] if hari_idx < len(hari_list) else "Luar Jadwal"
         jam_mulai = jam_list[sesi_mulai] if sesi_mulai < len(jam_list) else "Luar Jam"
         
+        if jam_mulai != "Luar Jam":
+            try:
+                waktu_mulai = datetime.strptime(jam_mulai, "%H.%M")
+                durasi_menit = sks * 35
+                waktu_selesai = waktu_mulai + timedelta(minutes=durasi_menit)
+                jam_selesai = waktu_selesai.strftime("%H.%M")
+            except ValueError:
+                jam_selesai = "Format Jam Salah"
+        else:
+            jam_selesai = "Luar Jam"
+            
         data_jadwal.append({
             'Status': status,
             'Kode MK': sesi['kode_mk'],
@@ -139,6 +147,7 @@ def decode_jadwal_ke_dataframe(solusi, sesi_kuliah, ruangan, jumlah_timeslot, ha
             'Ruang': ruangan[id_ruang],
             'Hari': nama_hari,
             'Jam Mulai': jam_mulai,
+            'Jam Selesai': jam_selesai, 
             'Ket. Sesi': f"Sesi {sesi_mulai+1} - {sesi_selesai+1}"
         })
         
@@ -156,10 +165,7 @@ def generate_smart_individual(sesi_kuliah, jumlah_ruang, jumlah_timeslot):
         
         valid = False
         for _ in range(50):
-            if not valid_rooms: 
-                r = random.randint(0, jumlah_ruang-1)
-            else:
-                r = random.choice(valid_rooms) 
+            r = random.choice(valid_rooms) if valid_rooms else random.randint(0, jumlah_ruang-1)
             t = random.randint(0, jumlah_timeslot - sks)
             bentrok = False
             for j in range(sks):
@@ -192,29 +198,24 @@ def hitung_fitness(solusi, sesi_kuliah, jumlah_timeslot):
         
         for j in range(sks):
             waktu_aktif = id_waktu + j
+            
             if waktu_aktif >= jumlah_timeslot:
                 pelanggaran += 1
                 continue
-            if (id_ruang, waktu_aktif) in jadwal_terpakai:
-                pelanggaran += 1
-            else:
-                jadwal_terpakai.add((id_ruang, waktu_aktif))
-            if (dosen, waktu_aktif) in jadwal_dosen:
-                pelanggaran += 1
-            else:
-                jadwal_dosen.add((dosen, waktu_aktif))
+                
+            if (id_ruang, waktu_aktif) in jadwal_terpakai: pelanggaran += 1
+            else: jadwal_terpakai.add((id_ruang, waktu_aktif))
+                
+            if (dosen, waktu_aktif) in jadwal_dosen: pelanggaran += 1
+            else: jadwal_dosen.add((dosen, waktu_aktif))
 
-    fitness = 1.0 / (1.0 + pelanggaran)
-    return fitness, pelanggaran
+    return 1.0 / (1.0 + pelanggaran), pelanggaran
 
 def tournament_selection(populasi, fitness_scores, t_size):
     terpilih_idx = random.sample(range(len(populasi)), t_size)
     best_idx = max(terpilih_idx, key=lambda idx: fitness_scores[idx])
     return copy.deepcopy(populasi[best_idx])
 
-# ==========================================
-# 3. ENGINE UTAMA GENETIC ALGORITHM (GA)
-# ==========================================
 def run_ga(sesi_kuliah, jumlah_ruang, jumlah_timeslot, pop_size, max_gen, cr_rate, mut_rate, t_size):
     start_time = time.time()
     num_genes = len(sesi_kuliah)
@@ -233,27 +234,22 @@ def run_ga(sesi_kuliah, jumlah_ruang, jumlah_timeslot, pop_size, max_gen, cr_rat
             fitness_scores.append(fit)
             if fit > best_fitness:
                 best_fitness, best_pelanggaran, best_chromosome = fit, pel, copy.deepcopy(ind)
-                
-        if best_fitness == 1.0: 
-            print(f"-> Solusi Sempurna ditemukan pada Generasi ke-{gen+1}!")
-            break
+        if best_fitness == 1.0: break
             
         new_population = []
         sorted_pop = [x for _, x in sorted(zip(fitness_scores, populasi), key=lambda pair: pair[0], reverse=True)]
-        new_population.extend(copy.deepcopy(sorted_pop[:2])) # Elitism
+        new_population.extend(copy.deepcopy(sorted_pop[:2]))
         
         while len(new_population) < pop_size:
             parent1 = tournament_selection(populasi, fitness_scores, t_size)
             parent2 = tournament_selection(populasi, fitness_scores, t_size)
             
-            # Crossover
             if random.random() < cr_rate:
                 cross_point = random.randint(1, num_genes-1)
                 child = parent1[:cross_point] + parent2[cross_point:]
             else:
                 child = copy.deepcopy(parent1) if random.random() < 0.5 else copy.deepcopy(parent2)
             
-            # Mutation
             if random.random() < mut_rate: 
                 mut_idx = random.randint(0, num_genes-1)
                 sks = sesi_kuliah[mut_idx]['sks']
@@ -263,57 +259,53 @@ def run_ga(sesi_kuliah, jumlah_ruang, jumlah_timeslot, pop_size, max_gen, cr_rat
                 
             new_population.append(child)
         populasi = new_population
+        
+        if (gen + 1) % 10 == 0 or best_fitness == 1.0:
+            print(f"Generasi {gen+1:03d}/{max_gen} | Pelanggaran: {best_pelanggaran:03d} | Fitness: {best_fitness:.6f}")
 
     return best_fitness, best_pelanggaran, time.time() - start_time, best_chromosome
 
 # ==========================================
-# 4. EKSEKUSI DI GOOGLE COLAB
+# BLOK EKSEKUSI UTAMA (MAIN ROUTINE)
 # ==========================================
 if __name__ == "__main__":
-    print("==================================================")
-    print("🧬 MENJALANKAN OPTIMASI JADWAL: GENETIC ALGORITHM")
-    print("==================================================")
-    
+    print(f"Mencoba membaca file: {FILE_EXCEL}...")
     try:
-        # Load Data
         sesi_kuliah, ruangan = load_and_prepare_data(FILE_EXCEL)
-        print(f"✔ Dataset Berhasil Dimuat.")
-        print(f"✔ Total Kelas yang akan dijadwalkan: {len(sesi_kuliah)}")
-        print(f"✔ Total Ruangan Tersedia: {len(ruangan)}")
-        print(f"✔ Total Batas Maksimal Timeslot: {JUMLAH_TIMESLOT}")
-        print("--------------------------------------------------")
-        print("Proses Optimasi Berjalan...")
+        jumlah_timeslot = len(HARI_LIST) * len(JAM_LIST)
         
-        # Run GA
-        ga_fit, ga_pel, ga_time, ga_solusi = run_ga(
-            sesi_kuliah, len(ruangan), JUMLAH_TIMESLOT, 
+        print(f"\n📊 Status [S2]: Ditemukan {len(sesi_kuliah)} Kelas S2 untuk dijadwalkan.")
+        print(f"⏰ Total Kapasitas Waktu S2: {jumlah_timeslot} Slot Sesi Mingguan ({len(HARI_LIST)} Hari x {len(JAM_LIST)} Sesi).")
+        print("\n🚀 Memulai Proses Genetic Algorithm (GA) untuk S2...")
+        print("-" * 50)
+        
+        ga_fit, ga_pel, ga_time, ga_jadwal = run_ga(
+            sesi_kuliah, len(ruangan), jumlah_timeslot, 
             POP_SIZE, MAX_GEN, CR_RATE, MUT_RATE, T_SIZE
         )
         
-        # Decode Hasil ke Dataframe
-        df_hasil_ga = decode_jadwal_ke_dataframe(ga_solusi, sesi_kuliah, ruangan, JUMLAH_TIMESLOT, HARI_LIST, JAM_LIST)
+        print("-" * 50)
+        print("✅ Proses GA S2 Selesai!")
+        print("📈 HASIL EVALUASI GA S2:")
+        print(f" Waktu Komputasi : {ga_time:.2f} bandwidth/detik")
+        print(f" Sisa Bentrok    : {ga_pel} Kasus")
         
-        # Cetak Output Summary ke Konsol
-        print("\n================ HASIL EVALUASI ================")
-        print(f"⏱️ Waktu Komputasi    : {ga_time:.2f} detik")
-        print(f"❌ Sisa Pelanggaran  : {ga_pel} Kasus Bentrok")
-        print(f"🎯 Nilai Fitness Teori: {ga_fit:.6f}")
+        df_hasil = decode_jadwal_ke_dataframe(
+            ga_jadwal, sesi_kuliah, ruangan, 
+            jumlah_timeslot, HARI_LIST, JAM_LIST
+        )
         
-        # Kerapian Jadwal
-        total_kelas = len(sesi_kuliah)
-        kerapian = (max(0, total_kelas - ga_pel) / total_kelas) * 100
-        print(f"📈 Kerapian Jadwal   : {kerapian:.1f}%")
-        print("==================================================")
+        # Nama file output otomatis berubah menjadi Hasil_Jadwal_GA_S2.xlsx
+        nama_file_output = f"Hasil_Jadwal_GA_{JENJANG}.xlsx"
+        df_hasil.to_excel(nama_file_output, index=False)
+        print(f"\n💾 Jadwal S2 telah berhasil di-export ke: {nama_file_output}")
         
-        # Simpan Hasil ke Excel di Storage Colab
-        nama_output = "Hasil_Jadwal_GA_ColabS2.xlsx"
-        df_hasil_ga.to_excel(nama_output, index=False)
-        print(f"💾 File jadwal berhasil disimpan dengan nama: '{nama_output}'")
-        
-        # Tampilkan beberapa baris sampel hasil jadwal
-        print("\n👀 Sampel 5 Baris Hasil Penjadwalan:")
-        print(df_hasil_ga[['Status', 'Kode MK', 'Mata Kuliah', 'Dosen Pengampu', 'Ruang', 'Hari', 'Jam Mulai']].head(5).to_string())
+        print("\nPratinjau Data S2 (5 Baris Teratas):")
+        try:
+            from IPython.display import display
+            display(df_hasil.head())
+        except ImportError:
+            print(df_hasil.head())
 
     except Exception as e:
-        print(f"\n❌ Terjadi Kesalahan: {e}")
-        print("Pastikan file excel Anda sudah di-upload ke Google Colab di direktori yang benar.")
+        print(f"\n❌ Terjadi kesalahan: {e}")
