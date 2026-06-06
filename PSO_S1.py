@@ -3,21 +3,30 @@ import numpy as np
 import random
 import time
 import copy
+from datetime import datetime, timedelta
 
 # ==========================================
 # 1. KONFIGURASI INPUT & PARAMETER (Bisa Diubah)
 # ==========================================
-# Contoh Konfigurasi untuk S1 (Silakan sesuaikan jika ingin beralih ke S2)
 FILE_EXCEL = "3 Sheet Dataset S1 GA dan PSO2.xlsx" 
+
+# Hari disesuaikan hanya Senin sampai Jumat
 INPUT_HARI = "Senin, Selasa, Rabu, Kamis, Jumat"
-INPUT_JAM = "08.00, 08.50, 09.40, 10.30, 11.20, 13.00, 13.50, 14.40"
+
+# Slot jam tetap dari 07.30 s.d 17.05 (Interval 35 menit per SKS)
+INPUT_JAM = (
+    # Sesi Pagi (Berakhir pukul 12.10 untuk Istirahat)
+    "07.30, 08.05, 08.40, 09.15, 09.50, 10.25, 11.00, 11.35, "
+    # Sesi Siang - Sore (Mulai setelah Istirahat Siang)
+    "13.00, 13.35, 14.10, 14.45, 15.20, 15.55, 16.30, 17.05"
+)
 
 # Parameter Spesifik PSO
 NUM_PARTICLES = 50   # Jumlah Partikel
 MAX_ITER = 100       # Maksimal Iterasi
-W_INERTIA = 0.5      # Bobot Inersia (Eksplorasi mandiri / Swap)
-C1_COGNITIVE = 1.5   # Bobot Kognitif (Mengingat P-Best)
-C2_SOCIAL = 2.0      # Bobot Sosial (Mengikuti G-Best)
+W_INERTIA = 0.5      # Bobot Inersia
+C1_COGNITIVE = 1.5   # Bobot Kognitif (P-Best)
+C2_SOCIAL = 2.0      # Bobot Sosial (G-Best)
 
 # Proses List Hari dan Jam
 HARI_LIST = [x.strip() for x in INPUT_HARI.split(",") if x.strip()]
@@ -113,14 +122,10 @@ def decode_jadwal_ke_dataframe(solusi, sesi_kuliah, ruangan, jumlah_timeslot, ha
             else:
                 bentrok_ruang = True 
                 
-        if bentrok_ruang and bentrok_dosen:
-            status = "❌ Bentrok Ruang & Dosen"
-        elif bentrok_ruang:
-            status = "⚠️ Bentrok Ruang"
-        elif bentrok_dosen:
-            status = "⚠️ Bentrok Dosen"
-        else:
-            status = "✅ Aman"
+        if bentrok_ruang and bentrok_dosen: status = "❌ Bentrok Ruang & Dosen"
+        elif bentrok_ruang: status = "⚠️ Bentrok Ruang"
+        elif bentrok_dosen: status = "⚠️ Bentrok Dosen"
+        else: status = "✅ Aman"
         
         hari_idx = id_waktu // jumlah_sesi_per_hari
         sesi_mulai = id_waktu % jumlah_sesi_per_hari
@@ -128,6 +133,17 @@ def decode_jadwal_ke_dataframe(solusi, sesi_kuliah, ruangan, jumlah_timeslot, ha
         
         nama_hari = hari_list[hari_idx] if hari_idx < len(hari_list) else "Luar Jadwal"
         jam_mulai = jam_list[sesi_mulai] if sesi_mulai < len(jam_list) else "Luar Jam"
+        
+        if jam_mulai != "Luar Jam":
+            try:
+                waktu_mulai = datetime.strptime(jam_mulai, "%H.%M")
+                durasi_menit = sks * 35  
+                waktu_selesai = waktu_mulai + timedelta(minutes=durasi_menit)
+                jam_selesai = waktu_selesai.strftime("%H.%M")
+            except ValueError:
+                jam_selesai = "Format Jam Salah"
+        else:
+            jam_selesai = "Luar Jam"
         
         data_jadwal.append({
             'Status': status,
@@ -139,6 +155,7 @@ def decode_jadwal_ke_dataframe(solusi, sesi_kuliah, ruangan, jumlah_timeslot, ha
             'Ruang': ruangan[id_ruang],
             'Hari': nama_hari,
             'Jam Mulai': jam_mulai,
+            'Jam Selesai': jam_selesai,  
             'Ket. Sesi': f"Sesi {sesi_mulai+1} - {sesi_selesai+1}"
         })
         
@@ -156,10 +173,7 @@ def generate_smart_individual(sesi_kuliah, jumlah_ruang, jumlah_timeslot):
         
         valid = False
         for _ in range(50):
-            if not valid_rooms: 
-                r = random.randint(0, jumlah_ruang-1)
-            else:
-                r = random.choice(valid_rooms) 
+            r = random.choice(valid_rooms) if valid_rooms else random.randint(0, jumlah_ruang-1)
             t = random.randint(0, jumlah_timeslot - sks)
             bentrok = False
             for j in range(sks):
@@ -244,15 +258,10 @@ def run_pso(sesi_kuliah, jumlah_ruang, jumlah_timeslot, num_particles, max_iter,
             for d in range(num_dims):
                 rand_val = random.random()
                 
-                # Mengikuti G-Best (Social)
                 if rand_val < prob_gbest:
                     partikel[i][d] = gbest[d]
-                    
-                # Mengikuti P-Best (Cognitive)
                 elif rand_val < prob_gbest + prob_pbest:
                     partikel[i][d] = pbest[i][d]
-                    
-                # Inertia / Local Exploration
                 else:
                     if random.random() < 0.5: 
                         d2 = random.randint(0, num_dims-1)
@@ -281,45 +290,37 @@ if __name__ == "__main__":
     print("==================================================")
     
     try:
-        # Load Data
         sesi_kuliah, ruangan = load_and_prepare_data(FILE_EXCEL)
         print(f"✔ Dataset Berhasil Dimuat.")
         print(f"✔ Total Kelas yang akan dijadwalkan: {len(sesi_kuliah)}")
         print(f"✔ Total Ruangan Tersedia: {len(ruangan)}")
-        print(f"✔ Total Batas Maksimal Timeslot: {JUMLAH_TIMESLOT}")
+        print(f"✔ Total Batas Maksimal Timeslot Mingguan: {JUMLAH_TIMESLOT} ({len(HARI_LIST)} Hari x {len(JAM_LIST)} Sesi)")
         print("--------------------------------------------------")
         print("Proses Optimasi Berjalan...")
         
-        # Run PSO
         pso_fit, pso_pel, pso_time, pso_solusi = run_pso(
             sesi_kuliah, len(ruangan), JUMLAH_TIMESLOT, 
             NUM_PARTICLES, MAX_ITER, W_INERTIA, C1_COGNITIVE, C2_SOCIAL
         )
         
-        # Decode Hasil ke Dataframe
         df_hasil_pso = decode_jadwal_ke_dataframe(pso_solusi, sesi_kuliah, ruangan, JUMLAH_TIMESLOT, HARI_LIST, JAM_LIST)
         
-        # Cetak Output Summary ke Konsol
         print("\n================ HASIL EVALUASI ================")
         print(f"⏱️ Waktu Komputasi    : {pso_time:.2f} detik")
         print(f"❌ Sisa Pelanggaran  : {pso_pel} Kasus Bentrok")
         print(f"🎯 Nilai Fitness Teori: {pso_fit:.6f}")
         
-        # Kerapian Jadwal
         total_kelas = len(sesi_kuliah)
         kerapian = (max(0, total_kelas - pso_pel) / total_kelas) * 100
         print(f"📈 Kerapian Jadwal   : {kerapian:.1f}%")
         print("==================================================")
         
-        # Simpan Hasil ke Excel di Storage Colab
-        nama_output = "Hasil_Jadwal_PSO_ColabS1.xlsx"
+        nama_output = "Hasil_Jadwal_PSO_S1.xlsx"
         df_hasil_pso.to_excel(nama_output, index=False)
         print(f"💾 File jadwal berhasil disimpan dengan nama: '{nama_output}'")
         
-        # Tampilkan beberapa baris sampel hasil jadwal
         print("\n👀 Sampel 5 Baris Hasil Penjadwalan:")
-        print(df_hasil_pso[['Status', 'Kode MK', 'Mata Kuliah', 'Dosen Pengampu', 'Ruang', 'Hari', 'Jam Mulai']].head(5).to_string())
+        print(df_hasil_pso[['Status', 'Kode MK', 'Mata Kuliah', 'Dosen Pengampu', 'Ruang', 'Hari', 'Jam Mulai', 'Jam Selesai']].head(5).to_string())
 
     except Exception as e:
         print(f"\n❌ Terjadi Kesalahan: {e}")
-        print("Pastikan file excel Anda sudah di-upload ke Google Colab di direktori yang benar.")
