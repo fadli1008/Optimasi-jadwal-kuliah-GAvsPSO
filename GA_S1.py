@@ -1,32 +1,31 @@
 import pandas as pd
-import numpy as np
 import random
 import time
 import copy
 from datetime import datetime, timedelta
 
 # ==========================================
-# KONFIGURASI PARAMETER (Silakan sesuaikan)
+# KONFIGURASI PARAMETER (GA)
 # ==========================================
 FILE_EXCEL = "3 Sheet Dataset S1 GA dan PSO2.xlsx" 
 JENJANG = "S1" 
 
-# Pengaturan Waktu (Diperbanyak menjadi 14 Sesi per hari, berbasis kelipatan 35 menit)
 HARI_LIST = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat"]
 JAM_LIST = [
-    "07.30", "08.05", "08.40", "09.15", "09.50", "10.25", "11.00", "11.35", # Sesi Pagi (Sesi 1 - 8)
-    "13.00", "13.35", "14.10", "14.45", "15.20", "15.55", "16.30", "17.05"  # Sesi Siang-Sore (Sesi 9 - 16)
+    "07.30", "08.05", "08.40", "09.15", "09.50", "10.25", "11.00", "11.35",
+    "13.00", "13.35", "14.10", "14.45", "15.20", "15.55", "16.30", "17.05"  
 ]
+SESI_PER_HARI = len(JAM_LIST)
 
-# Parameter Genetic Algorithm (GA)
-POP_SIZE = 50       
-MAX_GEN = 100       
-CR_RATE = 0.8       
-MUT_RATE = 0.2      
+# Parameter GA (Dimodifikasi untuk Hybrid/Memetic)
+POP_SIZE = 100      
+MAX_GEN = 500      
+CR_RATE = 0.85      
+MUT_RATE = 0.5      # Dinaikkan karena mutasinya cerdas (hanya menyerang gen yang rusak)
 T_SIZE = 5          
 
 # ==========================================
-# FUNGSI BACKEND & DECODER
+# FUNGSI BACKEND & PREPROCESSING
 # ==========================================
 def load_and_prepare_data(file_path):
     df_ajar = pd.read_excel(file_path, sheet_name='Data Bidang Ajar')
@@ -39,16 +38,31 @@ def load_and_prepare_data(file_path):
     ajar_dict = df_ajar.groupby('Kode Mata Kuliah')['Kode Dosen'].apply(list).to_dict()
     kode_to_nama_dosen = dict(zip(df_ajar['Kode Dosen'], df_ajar['Nama Dosen']))
     
-    ruangan = df_ruang['Ruang'].tolist()
-    ruang_jurusan = df_ruang['Jurusan'].tolist()
+    ruang_raw = df_ruang['Ruang'].astype(str).tolist()
+    jurusan_raw = df_ruang['Jurusan'].astype(str).tolist()
     
+    ruangan = []
+    ruang_to_unique_idx = {}
+    
+    for r in ruang_raw:
+        r_norm = r.strip()
+        if r_norm not in ruang_to_unique_idx:
+            ruang_to_unique_idx[r_norm] = len(ruangan)
+            ruangan.append(r_norm)
+            
     jurusan_to_ruang_idx = {}
-    for idx, jur in enumerate(ruang_jurusan):
-        jur_norm = str(jur).strip().lower()
+    for r, jur in zip(ruang_raw, jurusan_raw):
+        jur_norm = jur.strip().lower()
+        r_norm = r.strip()
+        unique_idx = ruang_to_unique_idx[r_norm]
+        
         if jur_norm not in jurusan_to_ruang_idx:
-            jurusan_to_ruang_idx[jur_norm] = []
-        jurusan_to_ruang_idx[jur_norm].append(idx)
-    
+            jurusan_to_ruang_idx[jur_norm] = set()
+        jurusan_to_ruang_idx[jur_norm].add(unique_idx)
+        
+    for jur in jurusan_to_ruang_idx:
+        jurusan_to_ruang_idx[jur] = list(jurusan_to_ruang_idx[jur])
+        
     def proses_sesi(df_target):
         sesi_list = []
         course_dosen_idx = {} 
@@ -64,8 +78,10 @@ def load_and_prepare_data(file_path):
                 dosen_terpilih = f"DUMMY-{kode_mk}"
                 
             nama_lengkap_dosen = kode_to_nama_dosen.get(dosen_terpilih, dosen_terpilih)
-            jurusan_kelas = str(row['Jurusan']).strip().lower()
-            valid_rooms = jurusan_to_ruang_idx.get(jurusan_kelas, list(range(len(ruangan))))
+            jurusan_kelas = str(row['Jurusan']).strip()
+            jurusan_norm = jurusan_kelas.lower()
+            
+            valid_rooms = jurusan_to_ruang_idx.get(jurusan_norm, list(range(len(ruangan))))
                 
             sesi_list.append({
                 'id_sesi': index,
@@ -74,17 +90,19 @@ def load_and_prepare_data(file_path):
                 'sks': row['SKS'],
                 'dosen': dosen_terpilih,        
                 'nama_dosen': nama_lengkap_dosen, 
-                'jurusan': row['Jurusan'],
+                'jurusan': jurusan_kelas,
                 'valid_rooms': valid_rooms
             })
         return sesi_list
 
     return proses_sesi(df_kelas), ruangan
 
-def decode_jadwal_ke_dataframe(solusi, sesi_kuliah, ruangan, jumlah_timeslot, hari_list, jam_list):
+def get_valid_timeslots(sks, jumlah_timeslot):
+    return [t for t in range(jumlah_timeslot) if (t % SESI_PER_HARI) + sks <= SESI_PER_HARI]
+
+def decode_jadwal_ke_dataframe(solusi, sesi_kuliah, ruangan, jumlah_timeslot):
     peta_ruang = {}
     peta_dosen = {}
-    jumlah_sesi_per_hari = len(jam_list)
     
     for i, (id_ruang, id_waktu) in enumerate(solusi):
         sks = sesi_kuliah[i]['sks']
@@ -98,7 +116,6 @@ def decode_jadwal_ke_dataframe(solusi, sesi_kuliah, ruangan, jumlah_timeslot, ha
                 peta_dosen[(dosen, w_aktif)].append(i)
 
     data_jadwal = []
-    
     for i, (id_ruang, id_waktu) in enumerate(solusi):
         sesi = sesi_kuliah[i]
         sks = sesi['sks']
@@ -106,32 +123,35 @@ def decode_jadwal_ke_dataframe(solusi, sesi_kuliah, ruangan, jumlah_timeslot, ha
         
         bentrok_ruang = False
         bentrok_dosen = False
+        lintas_hari = (id_waktu % SESI_PER_HARI) + sks > SESI_PER_HARI
+        
         for j in range(sks):
             w_aktif = id_waktu + j
             if w_aktif < jumlah_timeslot:
                 if len(peta_ruang.get((id_ruang, w_aktif), [])) > 1: bentrok_ruang = True
                 if len(peta_dosen.get((dosen, w_aktif), [])) > 1: bentrok_dosen = True
             else:
-                bentrok_ruang = True 
+                lintas_hari = True
                 
-        if bentrok_ruang and bentrok_dosen: status = "❌ Bentrok Ruang & Dosen"
-        elif bentrok_ruang: status = "⚠️ Bentrok Ruang"
-        elif bentrok_dosen: status = "⚠️ Bentrok Dosen"
-        else: status = "✅ Aman"
+        errs = []
+        if bentrok_ruang: errs.append("Ruang")
+        if bentrok_dosen: errs.append("Dosen")
+        if lintas_hari: errs.append("Lintas Hari")
         
-        hari_idx = id_waktu // jumlah_sesi_per_hari
-        sesi_mulai = id_waktu % jumlah_sesi_per_hari
-        sesi_selesai = sesi_mulai + sks - 1
+        status = f"❌ Bentrok {' & '.join(errs)}" if errs else "✅ Aman"
         
-        nama_hari = hari_list[hari_idx] if hari_idx < len(hari_list) else "Luar Jadwal"
-        jam_mulai = jam_list[sesi_mulai] if sesi_mulai < len(jam_list) else "Luar Jam"
+        hari_idx = id_waktu // SESI_PER_HARI
+        sesi_mulai = id_waktu % SESI_PER_HARI
+        sesi_selesai_idx = sesi_mulai + sks - 1
         
-        if jam_mulai != "Luar Jam":
+        nama_hari = HARI_LIST[hari_idx] if hari_idx < len(HARI_LIST) else "Luar Jadwal"
+        jam_mulai = JAM_LIST[sesi_mulai] if sesi_mulai < len(JAM_LIST) else "Luar Jam"
+        
+        if jam_mulai != "Luar Jam" and sesi_selesai_idx < len(JAM_LIST):
             try:
-                waktu_mulai = datetime.strptime(jam_mulai, "%H.%M")
-                durasi_menit = sks * 35
-                waktu_selesai = waktu_mulai + timedelta(minutes=durasi_menit)
-                jam_selesai = waktu_selesai.strftime("%H.%M")
+                jam_selesai_slot_terakhir = JAM_LIST[sesi_selesai_idx]
+                waktu_terakhir = datetime.strptime(jam_selesai_slot_terakhir, "%H.%M")
+                jam_selesai = (waktu_terakhir + timedelta(minutes=35)).strftime("%H.%M")
             except ValueError:
                 jam_selesai = "Format Jam Salah"
         else:
@@ -148,67 +168,65 @@ def decode_jadwal_ke_dataframe(solusi, sesi_kuliah, ruangan, jumlah_timeslot, ha
             'Hari': nama_hari,
             'Jam Mulai': jam_mulai,
             'Jam Selesai': jam_selesai, 
-            'Ket. Sesi': f"Sesi {sesi_mulai+1} - {sesi_selesai+1}"
+            'Ket. Sesi': f"Sesi {sesi_mulai+1} - {sesi_selesai_idx+1}"
         })
         
     return pd.DataFrame(data_jadwal)
 
-def generate_smart_individual(sesi_kuliah, jumlah_ruang, jumlah_timeslot):
+def generate_random_individual(sesi_kuliah, jumlah_ruang, jumlah_timeslot):
     individu = []
-    jadwal_terpakai = set()
-    jadwal_dosen = set()
-    
     for sesi in sesi_kuliah:
         sks = sesi['sks']
-        dosen = sesi['dosen']
         valid_rooms = sesi['valid_rooms'] 
+        valid_t_options = get_valid_timeslots(sks, jumlah_timeslot)
         
-        valid = False
-        for _ in range(50):
-            r = random.choice(valid_rooms) if valid_rooms else random.randint(0, jumlah_ruang-1)
-            t = random.randint(0, jumlah_timeslot - sks)
-            bentrok = False
-            for j in range(sks):
-                w_aktif = t + j
-                if (r, w_aktif) in jadwal_terpakai or (dosen, w_aktif) in jadwal_dosen:
-                    bentrok = True
-                    break
-            if not bentrok:
-                individu.append((r, t))
-                for j in range(sks):
-                    jadwal_terpakai.add((r, t+j))
-                    jadwal_dosen.add((dosen, t+j))
-                valid = True
-                break
-        if not valid:
-            r = random.choice(valid_rooms) if valid_rooms else random.randint(0, jumlah_ruang-1)
-            t = random.randint(0, jumlah_timeslot - sks)
-            individu.append((r, t))
+        if not valid_t_options: valid_t_options = [0]
+        
+        r = random.choice(valid_rooms) if valid_rooms else random.randint(0, jumlah_ruang-1)
+        t = random.choice(valid_t_options)
+        individu.append((r, t))
     return individu
 
-def hitung_fitness(solusi, sesi_kuliah, jumlah_timeslot):
-    pelanggaran = 0
-    jadwal_terpakai = set()
-    jadwal_dosen = set()
+# ==========================================
+# PENAMBAHAN FITUR: MUTASI CERDAS (REPAIR)
+# ==========================================
+def cari_indeks_konflik(solusi, sesi_kuliah, jumlah_timeslot):
+    """Mencari persis di indeks mana kelas-kelas saling bertabrakan"""
+    jadwal_terpakai = {}
+    jadwal_dosen = {}
+    konflik_idx = set()
 
     for i in range(len(solusi)):
         id_ruang, id_waktu = solusi[i]
         sks = sesi_kuliah[i]['sks']
         dosen = sesi_kuliah[i]['dosen']
         
+        if (id_waktu % SESI_PER_HARI) + sks > SESI_PER_HARI:
+            konflik_idx.add(i)
+            
         for j in range(sks):
             waktu_aktif = id_waktu + j
             
             if waktu_aktif >= jumlah_timeslot:
-                pelanggaran += 1
+                konflik_idx.add(i)
                 continue
                 
-            if (id_ruang, waktu_aktif) in jadwal_terpakai: pelanggaran += 1
-            else: jadwal_terpakai.add((id_ruang, waktu_aktif))
+            if (id_ruang, waktu_aktif) in jadwal_terpakai: 
+                konflik_idx.add(i)
+                konflik_idx.add(jadwal_terpakai[(id_ruang, waktu_aktif)])
+            else: 
+                jadwal_terpakai[(id_ruang, waktu_aktif)] = i
                 
-            if (dosen, waktu_aktif) in jadwal_dosen: pelanggaran += 1
-            else: jadwal_dosen.add((dosen, waktu_aktif))
+            if (dosen, waktu_aktif) in jadwal_dosen: 
+                konflik_idx.add(i)
+                konflik_idx.add(jadwal_dosen[(dosen, waktu_aktif)])
+            else: 
+                jadwal_dosen[(dosen, waktu_aktif)] = i
 
+    return list(konflik_idx)
+
+def hitung_fitness(solusi, sesi_kuliah, jumlah_timeslot):
+    pelanggaran = len(cari_indeks_konflik(solusi, sesi_kuliah, jumlah_timeslot))
     return 1.0 / (1.0 + pelanggaran), pelanggaran
 
 def tournament_selection(populasi, fitness_scores, t_size):
@@ -221,7 +239,7 @@ def run_ga(sesi_kuliah, jumlah_ruang, jumlah_timeslot, pop_size, max_gen, cr_rat
     num_genes = len(sesi_kuliah)
     if num_genes == 0: return 1.0, 0, 0.0, []
     
-    populasi = [generate_smart_individual(sesi_kuliah, jumlah_ruang, jumlah_timeslot) for _ in range(pop_size)]
+    populasi = [generate_random_individual(sesi_kuliah, jumlah_ruang, jumlah_timeslot) for _ in range(pop_size)]
     
     best_fitness = 0
     best_pelanggaran = float('inf')
@@ -234,9 +252,13 @@ def run_ga(sesi_kuliah, jumlah_ruang, jumlah_timeslot, pop_size, max_gen, cr_rat
             fitness_scores.append(fit)
             if fit > best_fitness:
                 best_fitness, best_pelanggaran, best_chromosome = fit, pel, copy.deepcopy(ind)
-        if best_fitness == 1.0: break
+                
+        if best_fitness == 1.0: 
+            print(f"Generasi {gen+1:03d}/{max_gen} | Pelanggaran: {best_pelanggaran:03d} | Fitness: {best_fitness:.6f} (Sempurna!)")
+            break
             
         new_population = []
+        # Elitism
         sorted_pop = [x for _, x in sorted(zip(fitness_scores, populasi), key=lambda pair: pair[0], reverse=True)]
         new_population.extend(copy.deepcopy(sorted_pop[:2]))
         
@@ -244,37 +266,55 @@ def run_ga(sesi_kuliah, jumlah_ruang, jumlah_timeslot, pop_size, max_gen, cr_rat
             parent1 = tournament_selection(populasi, fitness_scores, t_size)
             parent2 = tournament_selection(populasi, fitness_scores, t_size)
             
+            # Crossover
             if random.random() < cr_rate:
                 cross_point = random.randint(1, num_genes-1)
                 child = parent1[:cross_point] + parent2[cross_point:]
             else:
                 child = copy.deepcopy(parent1) if random.random() < 0.5 else copy.deepcopy(parent2)
             
-            if random.random() < mut_rate: 
-                mut_idx = random.randint(0, num_genes-1)
-                sks = sesi_kuliah[mut_idx]['sks']
-                valid_rooms = sesi_kuliah[mut_idx]['valid_rooms']
-                r_baru = random.choice(valid_rooms) if valid_rooms else random.randint(0, jumlah_ruang-1)
-                child[mut_idx] = (r_baru, random.randint(0, jumlah_timeslot - sks))
+            # Mutasi Terarah (Targeted Mutation)
+            if random.random() < mut_rate:
+                kelas_bentrok = cari_indeks_konflik(child, sesi_kuliah, jumlah_timeslot)
+                
+                if kelas_bentrok:
+                    # Rombak acak jadwal kelas-kelas yang saling menabrak (Maks 50% dari yang bentrok agar sisa struktur genetik tidak hancur)
+                    jml_rombak = max(1, int(len(kelas_bentrok) * 0.5))
+                    target_mutasi = random.sample(kelas_bentrok, k=min(jml_rombak, len(kelas_bentrok)))
+                    
+                    for mut_idx in target_mutasi:
+                        sks = sesi_kuliah[mut_idx]['sks']
+                        valid_rooms = sesi_kuliah[mut_idx]['valid_rooms']
+                        valid_t_options = get_valid_timeslots(sks, jumlah_timeslot)
+                        
+                        r_baru = random.choice(valid_rooms) if valid_rooms else random.randint(0, jumlah_ruang-1)
+                        t_baru = random.choice(valid_t_options) if valid_t_options else 0
+                        child[mut_idx] = (r_baru, t_baru)
+                else:
+                    # Mutasi fallback jika tidak ada bentrok (sangat langka)
+                    mut_idx = random.randint(0, num_genes-1)
+                    sks = sesi_kuliah[mut_idx]['sks']
+                    valid_rooms = sesi_kuliah[mut_idx]['valid_rooms']
+                    valid_t_options = get_valid_timeslots(sks, jumlah_timeslot)
+                    child[mut_idx] = (random.choice(valid_rooms) if valid_rooms else random.randint(0, jumlah_ruang-1), 
+                                      random.choice(valid_t_options) if valid_t_options else 0)
                 
             new_population.append(child)
         populasi = new_population
         
-        if (gen + 1) % 10 == 0 or best_fitness == 1.0:
+        if (gen + 1) % 10 == 0:
             print(f"Generasi {gen+1:03d}/{max_gen} | Pelanggaran: {best_pelanggaran:03d} | Fitness: {best_fitness:.6f}")
 
     return best_fitness, best_pelanggaran, time.time() - start_time, best_chromosome
 
-# ==========================================
-# BLOK EKSEKUSI UTAMA (MAIN ROUTINE)
-# ==========================================
 if __name__ == "__main__":
     print(f"Mencoba membaca file: {FILE_EXCEL}...")
     try:
         sesi_kuliah, ruangan = load_and_prepare_data(FILE_EXCEL)
-        jumlah_timeslot = len(HARI_LIST) * len(JAM_LIST)
+        jumlah_timeslot = len(HARI_LIST) * SESI_PER_HARI
         
         print(f"\n📊 Status: Ditemukan {len(sesi_kuliah)} Kelas untuk dijadwalkan.")
+        print(f"🏠 Total Ruangan Fisik Unik: {len(ruangan)} Ruangan.")
         print(f"⏰ Total Kapasitas Waktu Tersedia: {jumlah_timeslot} Slot Sesi Mingguan.")
         print("\n🚀 Memulai Proses Genetic Algorithm (GA)...")
         print("-" * 50)
@@ -291,20 +331,12 @@ if __name__ == "__main__":
         print(f" Sisa Bentrok    : {ga_pel} Kasus")
         
         df_hasil = decode_jadwal_ke_dataframe(
-            ga_jadwal, sesi_kuliah, ruangan, 
-            jumlah_timeslot, HARI_LIST, JAM_LIST
+            ga_jadwal, sesi_kuliah, ruangan, jumlah_timeslot
         )
         
         nama_file_output = f"Hasil_Jadwal_GA_{JENJANG}.xlsx"
         df_hasil.to_excel(nama_file_output, index=False)
         print(f"\n💾 Jadwal telah berhasil di-export ke: {nama_file_output}")
         
-        print("\nPratinjau Data (5 Baris Teratas):")
-        try:
-            from IPython.display import display
-            display(df_hasil.head())
-        except ImportError:
-            print(df_hasil.head())
-
     except Exception as e:
         print(f"\n❌ Terjadi kesalahan: {e}")
